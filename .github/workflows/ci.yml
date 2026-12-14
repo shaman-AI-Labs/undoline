@@ -1,7 +1,10 @@
 name: ci
 
+# Work branches are tested through their pull request; running on every push as well would test each commit
+# twice and double the wait for the scarce macOS runners.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

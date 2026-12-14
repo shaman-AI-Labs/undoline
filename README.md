@@ -91,7 +91,13 @@ current protocol (2026-07-28, per-request metadata) and earlier handshake-based 
 
 `undl_restore` never acts on the first call: it returns the plan and a confirmation code bound to the step and to
 the project's current content. Only a second call with that code applies it, and only if nothing changed in
-between. The restore is recorded as a step, so it can be undone the same way.
+between (checked under the same lock as the restore itself). The restore is recorded as a step, so it can be
+undone the same way.
+
+The confirmation code protects against applying a stale plan. It is **not** an approval by a person: the agent
+receives the code and can send it back. If you want to approve every restore yourself, do not auto-approve
+`undl_restore` in your agent's MCP settings (it is marked destructive, so clients ask by default). An agent that
+can run shell commands can also run `undl restore --yes`; every restore is recorded and can be undone either way.
 
 Register the server with your agent (run it from the project folder, or pass `-C /path/to/project`):
 
@@ -123,6 +129,16 @@ Hooks skip Undoline's own MCP tools, so nothing is recorded twice.
 - Edits made outside the agent (by you, or a tool without hooks) are picked up at the next prompt, at the end
   of a turn, or at the next step.
 - A restore first saves the current state, then rewrites only the files that differ, so every restore can be undone.
+  Before touching any file it checks that the whole restore can be carried out, and it refuses (changing
+  nothing) when a file cannot be read, so that its current content could not be saved, or when a folder that
+  holds untracked files is in the way. The restore is written to the timeline before files change; if it still
+  fails partway (a full disk, for example), the timeline shows it as failed and `undl restore <step> --yes`
+  puts the state before it back. Once a restore has started, Ctrl-C does not interrupt it.
+- Snapshots keep the exact bytes of every file: the project's `.gitattributes` (line endings, filters) do not
+  apply to them.
+- Settings files of agents are changed only for Undoline's own entries. Everything outside the `hooks` section
+  keeps its content, key order and formatting; inside it, your hooks keep their content but are re-indented. Undoline does not write through symbolic links. Before it first changes a settings
+  file, it keeps a copy of the original in its data directory.
 - The hook only observes. It never prints a decision, always exits 0 and gives up on a snapshot after
   `UNDL_HOOK_TIMEOUT` (default 5s) and records that it skipped it, so it cannot block or stall the agent.
 - Overhead measured on synthetic projects: about 20 ms per step for 1,000 files, about 70 ms for 10,000 files.
@@ -130,8 +146,11 @@ Hooks skip Undoline's own MCP tools, so nothing is recorded twice.
 ## What is not covered
 
 - Files ignored by `.gitignore` or `.undlignore`, and by default `node_modules/`, `.venv/`, `venv/`,
-  `__pycache__/`, `target/` and `dist/`: never snapshotted and never touched by a restore.
-- Nested git repositories (shown by `undl init` and `undl status`).
+  `__pycache__/`, `target/` and `dist/`: never snapshotted and never touched by a restore. A file you add to
+  these lists later stops being snapshotted from the next snapshot on, and restores leave it alone.
+  `.undlignore` itself is not snapshotted either.
+- Nested git repositories (shown by `undl init` and `undl status`, and left alone by a restore even when they
+  were created later).
 - Anything outside the project folder: databases, network calls, other folders. Undoline undoes files, not the world.
 - When free disk space drops below `UNDL_MIN_FREE_MB` (default 1024), snapshots are skipped and noted in the timeline.
 
@@ -139,7 +158,8 @@ Hooks skip Undoline's own MCP tools, so nothing is recorded twice.
 
 Everything stays on your machine, in `UNDL_DATA_DIR` (mode 0700). Nothing is sent anywhere.
 The event log keeps tool names, file paths and shell commands with likely secrets redacted; it does not keep
-prompts or file contents. Snapshots, however, are full copies of your tracked files, so treat the data
+prompts or file contents (for tools Undoline does not know, it keeps the input's keys and short values, and only
+the size of long ones). Snapshots, however, are full copies of your tracked files, so treat the data
 directory like the project itself.
 
 ## Names

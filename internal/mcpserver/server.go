@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/shaman-ai-labs/undoline/internal/core"
 	"github.com/shaman-ai-labs/undoline/internal/shadow"
@@ -41,12 +43,15 @@ const (
 	codeInternal           = -32603
 	codeUnsupportedVersion = -32022
 
-	maxDiffBytes = 200_000
+	maxDiffBytes   = 200_000
+	maxLineBytes   = 16 << 20
+	maxClientRunes = 64
 )
 
 const instructions = `Undoline records every step an agent takes in this project and can put the project back to any recorded point.
 Use undl_timeline to see recorded steps, undl_diff to inspect one, and undl_checkpoint before risky work.
-undl_restore first returns a plan and a confirmation code; call it again with that code to apply. Every restore can itself be undone.`
+undl_restore first returns a plan and a confirmation code; call it again with that code to apply. The code only guards against
+applying a plan after the project changed; it is not a human approval. Every restore can itself be undone.`
 
 // Server is one stdio session.
 type Server struct {
@@ -78,19 +83,38 @@ type response struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-// Serve reads requests from in and writes responses to out until in is closed.
+// Serve reads requests from in and writes responses to out until in is closed or ctx is cancelled.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64*1024), 16<<20)
+	rd := bufio.NewReaderSize(in, 64*1024)
 	enc := json.NewEncoder(out) // Encode writes one line per message; json escapes newlines inside strings
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	null := json.RawMessage("null")
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		raw, tooLong, err := readLine(rd, maxLineBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if tooLong {
+			enc.Encode(response{JSONRPC: "2.0", ID: null, Error: &rpcError{Code: codeInvalidRequest, Message: "request too large"}})
+			continue
+		}
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
 			continue
 		}
+		if !json.Valid([]byte(line)) {
+			enc.Encode(response{JSONRPC: "2.0", ID: null, Error: &rpcError{Code: codeParseError, Message: "parse error"}})
+			continue
+		}
 		var req request
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			enc.Encode(response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: codeParseError, Message: "parse error"}})
+		if line[0] != '{' || json.Unmarshal([]byte(line), &req) != nil {
+			// A batch (JSON array) or a value that is not a request object.
+			enc.Encode(response{JSONRPC: "2.0", ID: null, Error: &rpcError{Code: codeInvalidRequest, Message: "invalid request: expected one JSON-RPC request object per line (batches are not supported)"}})
 			continue
 		}
 		if len(req.ID) == 0 { // a notification: never answered
@@ -111,7 +135,31 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			return err
 		}
 	}
-	return sc.Err()
+}
+
+// readLine reads one newline-terminated line. A line longer than max is read to its end and discarded
+// (tooLong), so one oversized message cannot stop the server.
+func readLine(rd *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
+	for {
+		chunk, err := rd.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(chunk) > max {
+				tooLong, line = true, nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		switch {
+		case err == nil:
+			return line, tooLong, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF) && (len(line) > 0 || tooLong):
+			return line, tooLong, nil
+		default:
+			return nil, false, err
+		}
+	}
 }
 
 type params struct {
@@ -137,7 +185,7 @@ func (s *Server) handle(ctx context.Context, req request) (any, *rpcError) {
 		json.Unmarshal(raw, &v)
 		if !slices.Contains(modernVersions, v) {
 			return nil, &rpcError{Code: codeUnsupportedVersion, Message: "Unsupported protocol version",
-				Data: map[string]any{"supported": append(slices.Clone(modernVersions), legacyVersions...), "requested": v}}
+				Data: map[string]any{"supported": slices.Clone(modernVersions), "requested": v}}
 		}
 		modern = true
 		if raw, ok := p.Meta[metaClientInfo]; ok {
@@ -190,9 +238,21 @@ func (s *Server) handle(ctx context.Context, req request) (any, *rpcError) {
 }
 
 func (s *Server) setClient(name string) {
+	// The name ends up in the timeline a person reads: keep it short and printable.
+	var b strings.Builder
+	n := 0
+	for _, r := range name {
+		if n == maxClientRunes {
+			break
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+			n++
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.client = name
+	s.client = strings.TrimSpace(b.String())
 }
 
 func (s *Server) agent() string {
@@ -252,7 +312,8 @@ func toolDefs() []map[string]any {
 			"name": "undl_restore", "title": "Restore the project",
 			"description": "Put the project's files back to how they were before (or, with after=true, after) a recorded step. " +
 				"Call it first without confirm: it changes nothing and returns the plan and a confirmation code. " +
-				"Then call it again with confirm set to that code to apply. The code is only valid while the project is unchanged. " +
+				"Then call it again with confirm set to that code to apply. The code is only valid while the project is unchanged; " +
+				"it is not an approval by the user, so show the plan to the user before applying it. " +
 				"The current state is saved first, so the restore itself appears as a step and can be undone. Ignored files are never touched.",
 			"inputSchema": obj(map[string]any{
 				"step":    map[string]any{"type": "integer", "minimum": 1, "description": "Step number from undl_timeline."},
@@ -333,8 +394,11 @@ func (s *Server) call(ctx context.Context, name string, raw json.RawMessage) (ma
 		if msg == "" {
 			msg = "checkpoint"
 		}
-		if len(msg) > 200 {
+		if utf8.RuneCountInString(msg) > 200 {
 			return toolError("message is longer than 200 characters"), nil
+		}
+		if strings.IndexFunc(msg, unicode.IsControl) >= 0 {
+			return toolError("message must be one line of text without control characters"), nil
 		}
 		ev, err := s.Core.Checkpoint(ctx, ws, s.agent(), "", "checkpoint", msg, false)
 		if err != nil {
@@ -435,7 +499,7 @@ func confirmCode(id int64, after bool, state string) string {
 }
 
 func (s *Server) restore(ctx context.Context, ws *store.Workspace, id int64, after bool, confirm *string) (map[string]any, *rpcError) {
-	state, ch, err := s.Core.PlanRestore(ctx, ws, id, after)
+	tree, plan, err := s.Core.PlanRestore(ctx, ws, id, after)
 	if err != nil {
 		return toolError("Cannot restore: " + err.Error()), nil
 	}
@@ -443,37 +507,56 @@ func (s *Server) restore(ctx context.Context, ws *store.Workspace, id int64, aft
 	if after {
 		which = "after"
 	}
-	tree, err := s.Core.Repo(ws).TreeOf(ctx, state) // the project's content, not the snapshot id
-	if err != nil {
-		return toolError("Cannot restore: " + err.Error()), nil
-	}
-	code := confirmCode(id, after, tree)
+	code := confirmCode(id, after, tree) // the project's content, not the snapshot id
+	ch := plan.Changes
 	if len(ch) == 0 {
-		return text(fmt.Sprintf("The project already matches the state %s step %d. Nothing to do.", which, id),
+		return text(fmt.Sprintf("The project already matches the state %s step %d. Nothing to do.%s", which, id, skippedNote(plan.Skipped)),
 			map[string]any{"changes": 0}), nil
 	}
 	if confirm == nil {
 		var b strings.Builder
 		fmt.Fprintf(&b, "Preview only, nothing was changed. Restoring the state %s step %d would change %d file(s):\n", which, id, len(ch))
 		writeChanges(&b, ch)
-		fmt.Fprintf(&b, "\nTo apply, call undl_restore again with step=%d, after=%t, confirm=%q. Ignored files are not touched; the current state is saved first, so this can be undone.", id, after, code)
+		b.WriteString(skippedNote(plan.Skipped))
+		fmt.Fprintf(&b, "\nShow this plan to the user. To apply, call undl_restore again with step=%d, after=%t, confirm=%q. Ignored files are not touched; the current state is saved first, so this can be undone.", id, after, code)
 		return text(b.String(), map[string]any{"preview": true, "changes": len(ch), "confirm": code}), nil
 	}
+	mismatch := "The confirmation code does not match: the project changed since the preview, or the step or direction differ. Nothing was changed. Call undl_restore without confirm to get a fresh plan."
 	if *confirm != code {
-		return toolError("The confirmation code does not match: the project changed since the preview, or the step or direction differ. Nothing was changed. Call undl_restore without confirm to get a fresh plan."), nil
+		return toolError(mismatch), nil
 	}
-	res, rid, err := s.Core.RestoreAs(ctx, ws, id, after, s.agent())
+	res, rid, err := s.Core.RestoreAs(ctx, ws, id, after, s.agent(), tree)
+	if errors.Is(err, core.ErrChanged) {
+		return toolError(mismatch), nil
+	}
 	if err != nil {
 		return toolError("Restore failed: " + err.Error()), nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Restored the state %s step %d (%d file(s) changed):\n", which, id, len(res.Changes))
 	writeChanges(&b, res.Changes)
+	b.WriteString(skippedNote(res.Skipped))
 	if !res.Exact {
 		b.WriteString("\nWarning: the project does not match the snapshot exactly.")
 	}
 	fmt.Fprintf(&b, "\nThis restore is step %d; to undo it, restore the state before step %d.", rid, rid)
 	return text(b.String(), map[string]any{"restored": true, "step": rid, "changes": len(res.Changes), "exact": res.Exact}), nil
+}
+
+func skippedNote(sk []shadow.Skip) string {
+	if len(sk) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nLeft alone (%d):\n", len(sk))
+	for i, x := range sk {
+		if i == 20 {
+			fmt.Fprintf(&b, "  … and %d more\n", len(sk)-20)
+			break
+		}
+		fmt.Fprintf(&b, "  %s (%s)\n", x.Path, x.Reason)
+	}
+	return b.String()
 }
 
 func writeChanges(b *strings.Builder, ch []shadow.Change) {

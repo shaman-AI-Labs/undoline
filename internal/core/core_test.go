@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -202,21 +201,15 @@ func TestUserRepositoryAndIgnoredFilesUntouched(t *testing.T) {
 	write(t, root, "secret.env", "TOKEN=1\n")
 	write(t, root, ".undlignore", "big/\n")
 	write(t, root, "big/blob.bin", "large\n")
-	// The user's git must not do background work (auto gc, maintenance, fsmonitor) that would change .git
-	// while the test compares it: that once made the check flaky on macOS.
-	git := func(args ...string) {
-		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false"}, args...)...)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
+	// The user's git must not do background work (auto gc, maintenance) that would change .git while the test
+	// compares it: that once made the check flaky on macOS. userGit also hides the caller's GIT_* variables.
+	userGit(t, root, "init", "-q")
+	userGit(t, root, "add", "-A")
+	userGit(t, root, "commit", "-qm", "user commit")
+	userGitFiles := gitDirFiles(t, root) // every entry in .git, with its type and content hash
+	if len(userGitFiles) < 5 || userGitFiles["HEAD"] == "" {
+		t.Fatalf("the user's repository was not created where expected: %v", userGitFiles)
 	}
-	git("init", "-q")
-	git("add", "-A")
-	git("commit", "-qm", "user commit")
-	userGitFiles := gitDirFiles(t, root) // every file in .git with its content hash
 
 	res, err := c.Init(ctx, root)
 	if err != nil {
@@ -342,11 +335,7 @@ func TestNestedRepositoryIsReportedAndSkipped(t *testing.T) {
 	c, root := env(t)
 	write(t, root, "a.txt", "1\n")
 	write(t, root, "vendor/lib/x.txt", "x\n")
-	cmd := exec.Command("git", "init", "-q", filepath.Join(root, "vendor/lib"))
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatal(err, string(out))
-	}
+	userGit(t, filepath.Join(root, "vendor/lib"), "init", "-q")
 	res, err := c.Init(ctx, root)
 	if err != nil {
 		t.Fatal(err)
@@ -418,16 +407,41 @@ func TestRestoreKeepsFilesCreatedBeforeTheStep(t *testing.T) {
 	}
 }
 
+// gitDirFiles maps every entry of root/.git (relative to .git) to its type and content: files by hash,
+// symbolic links by target, folders by name, so an added link or empty folder is noticed too.
 func gitDirFiles(t *testing.T, root string) map[string]string {
+	t.Helper()
+	gitDir := filepath.Join(root, ".git")
 	out := map[string]string{}
-	filepath.WalkDir(filepath.Join(root, ".git"), func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			b, _ := os.ReadFile(p)
-			rel, _ := filepath.Rel(root, p)
-			out[rel] = fmt.Sprintf("%x", sha256.Sum256(b))
+	err := filepath.WalkDir(gitDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(gitDir, p)
+		rel = filepath.ToSlash(rel)
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = "link " + target
+		case d.IsDir():
+			out[rel] = "dir"
+		case d.Type().IsRegular():
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = fmt.Sprintf("file %x", sha256.Sum256(b))
+		default:
+			out[rel] = "other " + d.Type().String()
 		}
 		return nil
 	})
+	if err != nil {
+		t.Fatalf("cannot read the user's .git: %v", err)
+	}
 	return out
 }
 

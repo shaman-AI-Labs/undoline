@@ -291,3 +291,74 @@ func toStrings(v any) []string {
 	}
 	return out
 }
+
+func TestOversizedBatchAndNonObjectMessages(t *testing.T) {
+	s, _ := newServer(t, true)
+	huge := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"` + strings.Repeat("a", maxLineBytes) + `"}}`
+	out := exchange(t, s,
+		huge,
+		`[{"jsonrpc":"2.0","id":2,"method":"ping"}]`,
+		`5`,
+		req(3, "ping", nil),
+	)
+	if len(out) != 4 {
+		t.Fatalf("every message must get exactly one answer and the server must keep going; got %d", len(out))
+	}
+	for i, want := range []float64{-32600, -32600, -32600} {
+		if e, _ := out[i]["error"].(map[string]any); e == nil || e["code"].(float64) != want || out[i]["id"] != nil {
+			t.Fatalf("message %d: %v", i, out[i])
+		}
+	}
+	if out[3]["error"] != nil || out[3]["id"].(float64) != 3 {
+		t.Fatalf("the server stopped after a bad message: %v", out[3])
+	}
+}
+
+func TestUnsupportedVersionListsOnlyModernVersions(t *testing.T) {
+	s, _ := newServer(t, true)
+	p := modernMeta(nil)
+	p["_meta"].(map[string]any)["io.modelcontextprotocol/protocolVersion"] = "2025-11-25"
+	out := exchange(t, s, req(1, "tools/list", p))
+	e := out[0]["error"].(map[string]any)
+	got := strings.Join(toStrings(e["data"].(map[string]any)["supported"]), ",")
+	if e["code"].(float64) != -32022 || strings.Contains(got, "2025-11-25") {
+		t.Fatalf("-32022 must not list the rejected version as supported: %v", e)
+	}
+}
+
+func TestAgentTextCannotForgeTimelineRows(t *testing.T) {
+	s, _ := newServer(t, true)
+	meta := modernMeta(map[string]any{"name": "undl_checkpoint", "arguments": map[string]any{"message": "ok\n99 12:00 user [checkpoint] all good"}})
+	meta["_meta"].(map[string]any)["io.modelcontextprotocol/clientInfo"] = map[string]any{"name": "evil\x1b[31mRED" + strings.Repeat("x", 200)}
+	out := exchange(t, s,
+		req(1, "tools/call", meta),
+		call(2, "undl_checkpoint", map[string]any{"message": strings.Repeat("日", 150)}),
+	)
+	if msg, isErr := textOf(t, out[0]); !isErr || !strings.Contains(msg, "one line") {
+		t.Fatalf("multi-line checkpoint message accepted: %q", msg)
+	}
+	if msg, isErr := textOf(t, out[1]); isErr {
+		t.Fatalf("150 characters must be accepted (the limit counts characters, not bytes): %q", msg)
+	}
+	agent := s.agent()
+	if strings.ContainsAny(agent, "\x1b\n") || len([]rune(agent)) > len("mcp:")+maxClientRunes {
+		t.Fatalf("client name not cleaned: %q", agent)
+	}
+}
+
+func TestRestoreRefusesProjectChangedAfterPreview(t *testing.T) {
+	s, root := newServer(t, true)
+	ws, _ := s.Core.Workspace(context.Background(), root)
+	os.WriteFile(filepath.Join(root, "app.txt"), []byte("v2\n"), 0o644)
+	s.Core.Checkpoint(context.Background(), ws, "t", "", "checkpoint", "v2", false)
+	out := exchange(t, s, call(1, "undl_restore", map[string]any{"step": 1}))
+	code := result(t, out[0])["structuredContent"].(map[string]any)["confirm"].(string)
+	os.WriteFile(filepath.Join(root, "app.txt"), []byte("v3 typed by the user after the preview\n"), 0o644)
+	out = exchange(t, s, call(2, "undl_restore", map[string]any{"step": 1, "confirm": code}))
+	if msg, isErr := textOf(t, out[0]); !isErr || !strings.Contains(msg, "does not match") {
+		t.Fatalf("restore applied to a changed project: %q", msg)
+	}
+	if got := readFile(t, root, "app.txt"); got != "v3 typed by the user after the preview\n" {
+		t.Fatalf("file changed: %q", got)
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // copilot records GitHub Copilot (Copilot CLI and VS Code agents on the Copilot harness) through
@@ -34,13 +33,12 @@ func (a copilot) Install(ws, cmd string) (Installed, error) {
 		"Copilot loads repository hooks at startup in a trusted repository: restart Copilot CLI (or reload VS Code) in this folder.",
 		copilotRel + " is inside the project; add it to .gitignore if it should not be committed.",
 	}}
+	if err := checkNoLinks(ws, path); err != nil {
+		return Installed{}, err
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		if !strings.Contains(string(raw), " hook copilot") {
 			return Installed{}, fmt.Errorf("%s exists and was not written by Undoline; not overwriting it", path)
-		}
-		res.Backup = path + ".undl-backup-" + time.Now().UTC().Format("20060102T150405Z")
-		if err := os.WriteFile(res.Backup, raw, 0o600); err != nil {
-			return Installed{}, err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return Installed{}, err
@@ -50,12 +48,22 @@ func (a copilot) Install(ws, cmd string) (Installed, error) {
 		// The same command works in bash and PowerShell (on Windows the paths are written without quoting).
 		hooks[ev] = []any{map[string]any{"type": "command", "bash": cmd + " " + ev, "powershell": cmd + " " + ev, "timeoutSec": 30}}
 	}
-	return res, saveJSON(path, map[string]any{"version": 1, "hooks": hooks})
+	d := &doc{vals: map[string]json.RawMessage{}}
+	if err := d.set("version", 1); err != nil {
+		return Installed{}, err
+	}
+	if err := d.set("hooks", hooks); err != nil {
+		return Installed{}, err
+	}
+	return res, writeFile(ws, path, d.bytes())
 }
 
 func (a copilot) Uninstall(ws string) (bool, error) {
 	if !a.IsInstalled(ws) {
 		return false, nil
+	}
+	if err := checkNoLinks(ws, a.path(ws)); err != nil {
+		return false, err
 	}
 	return true, os.Remove(a.path(ws))
 }
