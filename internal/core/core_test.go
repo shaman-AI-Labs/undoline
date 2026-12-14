@@ -86,18 +86,6 @@ func same(t *testing.T, got, want map[string]string) {
 	}
 }
 
-func gitDirHash(t *testing.T, root string) string {
-	h := sha256.New()
-	filepath.WalkDir(filepath.Join(root, ".git"), func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			b, _ := os.ReadFile(p)
-			fmt.Fprintf(h, "%s %x\n", p, sha256.Sum256(b))
-		}
-		return nil
-	})
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
 func TestEditBashRestoreRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	c, root := env(t)
@@ -214,10 +202,12 @@ func TestUserRepositoryAndIgnoredFilesUntouched(t *testing.T) {
 	write(t, root, "secret.env", "TOKEN=1\n")
 	write(t, root, ".undlignore", "big/\n")
 	write(t, root, "big/blob.bin", "large\n")
+	// The user's git must not do background work (auto gc, maintenance, fsmonitor) that would change .git
+	// while the test compares it: that once made the check flaky on macOS.
 	git := func(args ...string) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false"}, args...)...)
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
 			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
@@ -226,8 +216,7 @@ func TestUserRepositoryAndIgnoredFilesUntouched(t *testing.T) {
 	git("init", "-q")
 	git("add", "-A")
 	git("commit", "-qm", "user commit")
-	userGit := gitDirHash(t, root)
-	userGitFiles := gitDirFiles(t, root)
+	userGitFiles := gitDirFiles(t, root) // every file in .git with its content hash
 
 	res, err := c.Init(ctx, root)
 	if err != nil {
@@ -251,8 +240,8 @@ func TestUserRepositoryAndIgnoredFilesUntouched(t *testing.T) {
 	if got["main.go"] != "package main\n" || got["secret.env"] != "TOKEN=2\n" || got["big/blob.bin"] != "larger\n" {
 		t.Fatalf("restore touched ignored files or missed main.go: %v", got)
 	}
-	if after := gitDirHash(t, root); after != userGit {
-		t.Fatalf("the project's own .git was modified: %v", diffKeys(userGitFiles, gitDirFiles(t, root)))
+	if d := diffKeys(userGitFiles, gitDirFiles(t, root)); len(d) > 0 {
+		t.Fatalf("the project's own .git was modified: %v", d)
 	}
 }
 
