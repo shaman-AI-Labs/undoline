@@ -1,0 +1,54 @@
+#!/bin/sh
+# pre-push guard — scans EVERYTHING that is about to leave this machine, not just the last commit:
+# every commit not yet on the remote (its added lines, file names, message, author, committer and timezone),
+# plus the names of the pushed refs. Catches content that was committed with --no-verify or removed again
+# in a later commit (it would still be in the public history). Fails closed.
+set -eu
+GUARD_HOOK=pre-push
+. "$(dirname "$0")/guard-common.sh"
+
+remote=${1:?remote name expected}
+zero=0000000000000000000000000000000000000000
+guard_need_gitleaks
+pf=$(guard_patterns_file) || exit 1
+
+found=0
+while read -r lref lsha rref rsha; do
+  [ "$lsha" = "$zero" ] && continue                        # deleting a remote ref sends no content
+
+  out=$(printf 'pushed ref name\t%s\n' "$rref" | guard_scan_lines "$pf") \
+    || { printf '%s\n' "$out" >&2; guard_fail "forbidden pattern in the name of the pushed ref"; }
+
+  # What the remote really has is $rsha (git reports it for this push). Remote-tracking refs are NOT trusted:
+  # they can be stale or belong to another URL. New ref, or a remote tip we do not have: scan the whole history.
+  if [ "$rsha" != "$zero" ] && git cat-file -e "$rsha^{commit}" 2>/dev/null; then
+    range="$rsha..$lsha"
+  else
+    range="$lsha"
+  fi
+  commits=$(git rev-list $range)
+  [ -n "$commits" ] || continue
+
+  gitleaks git --log-opts="$range" --redact --no-banner --exit-code 1 . >/dev/null 2>&1 \
+    || guard_fail "gitleaks reported a possible secret in the commits being pushed (run: gitleaks git --redact -v .)"
+
+  for c in $commits; do
+    s=$(git rev-parse --short "$c")
+    out=$( {
+        git log -1 --format=%B "$c" | awk -v s="$s" '{ printf "commit %s message line %d\t%s\n", s, NR, $0 }'
+        git log -1 --format= --name-only --diff-filter=ACMR --diff-merges=first-parent "$c" \
+          | awk -v s="$s" 'NF { printf "commit %s path #%d\t%s\n", s, NR, $0 }'
+        git log -1 -p --format= -U0 --no-color --no-ext-diff --text --diff-filter=ACMR --diff-merges=first-parent "$c" \
+          | guard_diff_lines "commit $s "
+      } | guard_scan_lines "$pf") || { printf '%s\n' "$out" >&2; found=1; }
+
+    for who in author committer; do
+      case $who in author) f='%an <%ae>|%ad' ;; *) f='%cn <%ce>|%cd' ;; esac
+      line=$(git log -1 --date=raw --format="$f" "$c")
+      ( guard_check_identity "commit $s $who" "${line%|*}" "${line##* }" "$pf" ) || found=1
+    done
+  done
+done
+
+[ "$found" -eq 0 ] || guard_fail "push refused: the commits above would publish forbidden content (matched text not shown)"
+exit 0

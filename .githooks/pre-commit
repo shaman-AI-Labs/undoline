@@ -1,0 +1,32 @@
+#!/bin/sh
+# pre-commit guard — scans the STAGED changes and the commit identity before every commit. Fails closed.
+#
+#   1. Secret scan of the staged changes with gitleaks (must be installed).
+#   2. Forbidden local patterns in staged file NAMES and added lines (patterns file lives OUTSIDE the repository).
+#   3. Author and committer must equal guard.allowedIdentity, with dates in UTC (+0000).
+#
+# Configuration and format: see guard-common.sh and examples/forbidden-patterns.example.txt (fictional patterns only).
+# Findings are reported as file / line / pattern number — never the matched text.
+set -eu
+GUARD_HOOK=pre-commit
+. "$(dirname "$0")/guard-common.sh"
+
+guard_need_gitleaks
+gitleaks git --pre-commit --staged --redact --no-banner --exit-code 1 . >/dev/null 2>&1 \
+  || guard_fail "gitleaks reported a possible secret in the staged changes (run: gitleaks git --pre-commit --staged --redact -v .)"
+
+pf=$(guard_patterns_file) || exit 1
+
+out=$(git diff --cached --name-only --diff-filter=ACMR -z | tr '\0' '\n' | awk '{ printf "staged path #%d\t%s\n", NR, $0 }' \
+      | guard_scan_lines "$pf") || { printf '%s\n' "$out" >&2; guard_fail "forbidden pattern in a staged file name"; }
+
+out=$(git diff --cached --no-color --no-ext-diff --text -U0 --diff-filter=ACMR | guard_diff_lines "" \
+      | guard_scan_lines "$pf") || { printf '%s\n' "$out" >&2; guard_fail "forbidden pattern in staged changes (matched text not shown)"; }
+
+for who in AUTHOR COMMITTER; do
+  ident=$(git var "GIT_${who}_IDENT") || guard_fail "cannot read the $who identity"
+  tz=${ident##* }; rest=${ident% *}; nameemail=${rest% *}
+  guard_check_identity "$(printf '%s' "$who" | tr 'A-Z' 'a-z')" "$nameemail" "$tz" "$pf"
+done
+
+exit 0

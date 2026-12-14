@@ -1,0 +1,30 @@
+# Example forbidden-patterns file for .githooks/pre-commit — FICTIONAL values only.
+#
+# Keep your real file OUTSIDE the repository and point git at it:
+#   git config guard.forbiddenPatternsFile /path/outside/repo/forbidden-patterns.txt
+#
+# One POSIX extended regular expression per line, matched case-insensitively against
+# added lines and staged file names. Lines starting with # are comments.
+#
+# Note: awk has no \b. For a word boundary use ([^a-z0-9]|^) ... ([^a-z0-9]|$).
+
+# machine names
+(^|[^a-z0-9])example-host-1([^a-z0-9]|$)
+(^|[^a-z0-9])example-host-2([^a-z0-9]|$)
+
+# your system user name and home directory
+/home/exampleuser
+(^|[^a-z0-9])exampleuser([^a-z0-9]|$)
+
+# private networks (adjust to yours)
+192\.0\.2\.[0-9]+
+10\.99\.[0-9]+\.[0-9]+
+
+# private overlay / VPN domains
+example-tailnet\.example\.net
+
+# personal e-mail addresses
+someone@example\.com
+
+# names of private projects that must never be mentioned
+(^|[^a-z0-9])secret-project([^a-z0-9]|$)

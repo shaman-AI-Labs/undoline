@@ -1,0 +1,27 @@
+# build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# local data — never commit
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.undoline/
+fixtures-raw/
+
+# secrets and local config
+.env
+.env.*
+*.pem
+*.key
+forbidden-patterns.txt
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

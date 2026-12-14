@@ -1,0 +1,101 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            go_file: go1.27.5.linux-amd64.tar.gz
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+          - os: macos-15
+            go_file: go1.27.5.darwin-arm64.tar.gz
+            go_sha256: fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go (pinned, checksum verified)
+        env:
+          GO_FILE: ${{ matrix.go_file }}
+          GO_SHA256: ${{ matrix.go_sha256 }}
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/$GO_FILE" "https://go.dev/dl/$GO_FILE"
+          echo "${GO_SHA256}  $RUNNER_TEMP/$GO_FILE" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$GO_FILE" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race detector)
+        env:
+          GOFLAGS: -mod=readonly
+        run: go test -race -count=1 ./...
+
+      - name: Build
+        run: go build -trimpath -o undl ./cmd/undl && ./undl version
+
+  test-windows:
+    name: test (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Keep LF line endings so that formatting checks and test fixtures match the other systems.
+      - name: Configure git line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go (pinned, checksum verified)
+        env:
+          GO_FILE: go1.27.5.windows-amd64.zip
+          GO_SHA256: d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP $env:GO_FILE
+          Invoke-WebRequest -Uri "https://go.dev/dl/$env:GO_FILE" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $env:GO_SHA256) { throw "checksum mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP "go\bin")
+
+      - name: Check formatting
+        run: |
+          $files = gofmt -l .
+          if ($files) { throw "not formatted: $files" }
+
+      - name: Vet
+        run: go vet ./...
+
+      # The race detector needs cgo on Windows; the Linux and macOS jobs run it.
+      - name: Test
+        env:
+          GOFLAGS: -mod=readonly
+        run: go test -count=1 ./...
+
+      - name: Build
+        run: |
+          go build -trimpath -o undl.exe ./cmd/undl
+          ./undl.exe version

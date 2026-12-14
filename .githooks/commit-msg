@@ -1,0 +1,22 @@
+#!/bin/sh
+# commit-msg guard — the commit message is public too. Fails closed.
+#
+#   1. Secret scan of the message with gitleaks.
+#   2. Forbidden local patterns in EVERY message line. Lines starting with # are scanned too: with `git commit -F`
+#      or `-m` they are not stripped and end up in the published message.
+set -eu
+GUARD_HOOK=commit-msg
+. "$(dirname "$0")/guard-common.sh"
+
+msg=${1:?commit message file expected}
+guard_need_gitleaks
+pf=$(guard_patterns_file) || exit 1
+
+body=$(cat "$msg")
+printf '%s\n' "$body" | gitleaks stdin --redact --no-banner --exit-code 1 >/dev/null 2>&1 \
+  || guard_fail "gitleaks reported a possible secret in the commit message"
+
+out=$(printf '%s\n' "$body" | awk '{ printf "commit message line %d\t%s\n", NR, $0 }' | guard_scan_lines "$pf") \
+  || { printf '%s\n' "$out" >&2; guard_fail "forbidden pattern in the commit message (matched text not shown)"; }
+
+exit 0
