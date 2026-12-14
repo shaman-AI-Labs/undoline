@@ -406,3 +406,24 @@ func TestHookCommandOnWindows(t *testing.T) {
 		t.Fatal("a path with shell metacharacters must be refused")
 	}
 }
+
+// A file whose name starts with two dots is inside the project and must be recorded; a path that leaves the
+// project must be flagged, on every system (Windows writes "..\\" instead of "../").
+func TestDotDotNamesAndOutsidePaths(t *testing.T) {
+	c, root := setup(t)
+	a := get(t, "claude-code")
+	inside := map[string]any{"file_path": filepath.Join(root, "..notes.txt")}
+	send(t, c, a, map[string]any{"hook_event_name": "PreToolUse", "cwd": root, "session_id": "s", "tool_name": "Write", "tool_use_id": "d", "tool_input": inside})
+	os.WriteFile(filepath.Join(root, "..notes.txt"), []byte("x\n"), 0o644)
+	send(t, c, a, map[string]any{"hook_event_name": "PostToolUse", "cwd": root, "session_id": "s", "tool_name": "Write", "tool_use_id": "d", "tool_input": inside})
+	outside := map[string]any{"file_path": filepath.Join(root, "..", "elsewhere.txt")}
+	send(t, c, a, map[string]any{"hook_event_name": "PreToolUse", "cwd": root, "session_id": "s", "tool_name": "Write", "tool_use_id": "o", "tool_input": outside})
+	send(t, c, a, map[string]any{"hook_event_name": "PostToolUse", "cwd": root, "session_id": "s", "tool_name": "Write", "tool_use_id": "o", "tool_input": outside})
+	got := timeline(t, c, root)
+	if len(got) != 2 || got[0].files != "A ..notes.txt" || strings.Contains(got[0].summary, "outside") {
+		t.Fatalf("file named ..notes.txt not recorded as inside: %+v", got)
+	}
+	if !strings.Contains(got[1].summary, "outside the workspace") {
+		t.Fatalf("path leaving the project not flagged: %+v", got[1])
+	}
+}

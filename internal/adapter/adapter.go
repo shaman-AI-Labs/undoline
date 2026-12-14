@@ -258,7 +258,7 @@ func relativise(ev *Event, ws *store.Workspace) {
 			p = canon // the agent may reach the project through a symlink
 		}
 		rel, err := filepath.Rel(ws.Root, p)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		if err != nil || !datadir.Within(ws.Root, p) { // Within works with \ on Windows as well as /
 			outside = true
 			rels = append(rels, p)
 			continue

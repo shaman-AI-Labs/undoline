@@ -245,8 +245,8 @@ func (r Repo) refreshPaths(ctx context.Context, paths []string) error {
 			p = canon // the caller may reach the project through a symlink (on macOS, /var is /private/var)
 		}
 		rp, err := filepath.Rel(r.Work, p)
-		if err != nil || rp == "." || strings.HasPrefix(rp, "..") {
-			continue
+		if err != nil || rp == "." || !datadir.Within(r.Work, p) {
+			continue // outside the workspace (a name like "..notes" is inside and is kept)
 		}
 		if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
 			return r.fullAdd(ctx) // a directory: fall back to a full scan
