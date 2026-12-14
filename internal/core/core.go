@@ -96,11 +96,21 @@ func (c *Core) Init(ctx context.Context, dir string) (InitResult, error) {
 	} else if outer != nil && outer.Root != root {
 		return res, fmt.Errorf("%s is already covered by the workspace %s", root, outer.Root)
 	}
+	all, err := c.Store.Workspaces(ctx)
+	if err != nil {
+		return res, err
+	}
+	for _, w := range all {
+		if w.Root != root && datadir.Within(root, w.Root) {
+			// Two overlapping workspaces would both record (and restore) the inner one's files.
+			return res, fmt.Errorf("%s contains the workspace %s; record either the inner folder or the outer one, not both", root, w.Root)
+		}
+	}
 	ws := store.Workspace{ID: datadir.WorkspaceID(root), Root: root, Created: time.Now()}
 	if err := os.MkdirAll(c.Data.WorkspaceDir(ws.ID), 0o700); err != nil {
 		return res, err
 	}
-	unlock, err := shadow.Lock(ctx, c.Data.LockPath(ws.ID))
+	unlock, err := c.lockRepo(ctx, &ws)
 	if err != nil {
 		return res, err
 	}
@@ -168,8 +178,24 @@ func (c *Core) snapshot(ctx context.Context, repo shadow.Repo, paths []string, m
 	return snap.Commit, ""
 }
 
-func (c *Core) lock(ctx context.Context, ws *store.Workspace) (func(), string) {
+// lockRepo takes the workspace lock and, now that no other Undoline process can be using the shadow
+// repository, clears what a killed git left behind.
+func (c *Core) lockRepo(ctx context.Context, ws *store.Workspace) (func(), error) {
 	unlock, err := shadow.Lock(ctx, c.Data.LockPath(ws.ID))
+	if err != nil {
+		return nil, err
+	}
+	if repo := c.Repo(ws); repo.Exists() {
+		if err := repo.Prepare(ctx); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	return unlock, nil
+}
+
+func (c *Core) lock(ctx context.Context, ws *store.Workspace) (func(), string) {
+	unlock, err := c.lockRepo(ctx, ws)
 	if err != nil {
 		return nil, "snapshot skipped: " + err.Error()
 	}
@@ -304,35 +330,59 @@ func Target(ev *store.Event, after bool) (string, error) {
 	return snap, nil
 }
 
+// ErrChanged means the project changed between a restore's preview and the restore itself.
+var ErrChanged = errors.New("the project changed since the preview; nothing was changed")
+
 // PlanRestore lists what restoring to a step would change, without touching any file. It also returns the
-// snapshot of the current state the plan was computed against, so a caller can tell whether the project
-// changed between a preview and the restore.
-func (c *Core) PlanRestore(ctx context.Context, ws *store.Workspace, id int64, after bool) (string, []shadow.Change, error) {
+// tree of the current state the plan was computed against, so a caller can tell whether the project changed
+// between a preview and the restore. A restore that would not be safe is refused here already.
+func (c *Core) PlanRestore(ctx context.Context, ws *store.Workspace, id int64, after bool) (string, shadow.RestorePlan, error) {
 	ev, err := c.Store.Get(ctx, ws.ID, id)
 	if err != nil {
-		return "", nil, err
+		return "", shadow.RestorePlan{}, err
 	}
 	target, err := Target(ev, after)
 	if err != nil {
-		return "", nil, err
+		return "", shadow.RestorePlan{}, err
 	}
-	unlock, err := shadow.Lock(ctx, c.Data.LockPath(ws.ID))
+	if err := c.enoughSpace(); err != nil {
+		return "", shadow.RestorePlan{}, err
+	}
+	unlock, err := c.lockRepo(ctx, ws)
 	if err != nil {
-		return "", nil, err
+		return "", shadow.RestorePlan{}, err
 	}
 	defer unlock()
-	safety, ch, err := c.Repo(ws).Plan(ctx, target)
-	return safety.Commit, ch, err
+	repo := c.Repo(ws)
+	plan, err := repo.Plan(ctx, target)
+	if err != nil {
+		return "", plan, err
+	}
+	tree, err := repo.TreeOf(ctx, plan.Safety.Commit)
+	return tree, plan, err
+}
+
+func (c *Core) enoughSpace() error {
+	if free, err := c.Data.FreeBytes(); err == nil && free < c.MinFree {
+		return fmt.Errorf("%w: too little free disk space to save the current state first", shadow.ErrUnsafe)
+	}
+	return nil
 }
 
 // Restore returns the workspace to the state before (or after) a step and records the restore as a step,
 // so it can be undone in turn.
 func (c *Core) Restore(ctx context.Context, ws *store.Workspace, id int64, after bool) (shadow.RestoreResult, int64, error) {
-	return c.RestoreAs(ctx, ws, id, after, "undl")
+	return c.RestoreAs(ctx, ws, id, after, "undl", "")
 }
 
-// RestoreAs is Restore with the requester recorded in the timeline (for example "mcp:<client>").
-func (c *Core) RestoreAs(ctx context.Context, ws *store.Workspace, id int64, after bool, agent string) (shadow.RestoreResult, int64, error) {
+// RestoreAs is Restore with the requester recorded in the timeline (for example "mcp:<client>"). When
+// expectTree is set, the restore goes ahead only if the project still has exactly that content (the tree
+// PlanRestore returned for the preview); this is checked under the same lock as the restore itself.
+//
+// The restore is recorded as a step before any file is touched, holding the safety snapshot, so even a restore
+// that fails partway can be undone by restoring the state before that step. Once files are being changed, the
+// restore is not cancelled by ctx (a Ctrl-C must not leave the project half restored).
+func (c *Core) RestoreAs(ctx context.Context, ws *store.Workspace, id int64, after bool, agent, expectTree string) (shadow.RestoreResult, int64, error) {
 	var res shadow.RestoreResult
 	ev, err := c.Store.Get(ctx, ws.ID, id)
 	if err != nil {
@@ -342,35 +392,73 @@ func (c *Core) RestoreAs(ctx context.Context, ws *store.Workspace, id int64, aft
 	if err != nil {
 		return res, 0, err
 	}
-	unlock, err := shadow.Lock(ctx, c.Data.LockPath(ws.ID))
+	if err := c.enoughSpace(); err != nil {
+		return res, 0, err
+	}
+	unlock, err := c.lockRepo(ctx, ws)
 	if err != nil {
 		return res, 0, err
+	}
+	defer unlock()
+	repo := c.Repo(ws)
+	plan, err := repo.Plan(ctx, target)
+	if err != nil {
+		return res, 0, err
+	}
+	if expectTree != "" {
+		tree, err := repo.TreeOf(ctx, plan.Safety.Commit)
+		if err != nil {
+			return res, 0, err
+		}
+		if tree != expectTree {
+			return res, 0, ErrChanged
+		}
 	}
 	which := "before"
 	if after {
 		which = "after"
 	}
 	label := fmt.Sprintf("%s step %d", which, id)
-	res, err = c.Repo(ws).Restore(ctx, target, label)
-	unlock()
+	dctx, cancel := dbCtx(ctx)
+	rid, err := c.Store.Insert(dctx, store.Event{WorkspaceID: ws.ID, Agent: agent, Kind: "restore", Summary: "restored to " + label,
+		Status: "pending", SnapBefore: plan.Safety.Commit, Files: fileList(plan.Changes)})
+	cancel()
 	if err != nil {
 		return res, 0, err
+	}
+	actx := context.WithoutCancel(ctx)
+	res, err = repo.Apply(actx, plan, label)
+	if err != nil {
+		// Record what the project looks like now, so the timeline shows the partial restore.
+		snap, _ := c.snapshot(actx, repo, nil, "undl: after failed restore")
+		note := fmt.Sprintf("restore failed partway: %v; to undo it: undl restore %d --yes", err, rid)
+		dctx, cancel := dbCtx(actx)
+		defer cancel()
+		failed := fmt.Errorf("restore failed partway (recorded as step %d; `undl restore %d --yes` puts back the state before it): %w", rid, rid, err)
+		if cerr := c.Store.Complete(dctx, rid, "failed", snap, fileList(plan.Changes), note); cerr != nil {
+			return res, rid, fmt.Errorf("%w (and the timeline could not be updated: %v)", failed, cerr)
+		}
+		return res, rid, failed
 	}
 	note := ""
 	if !res.Exact {
 		note = "restore was not exact (see `undl diff`)"
 	}
-	files := make([]string, 0, len(res.Changes))
-	for i, ch := range res.Changes {
+	dctx, cancel = dbCtx(actx)
+	defer cancel()
+	return res, rid, c.Store.Complete(dctx, rid, "ok", res.After.Commit, fileList(res.Changes), note)
+}
+
+func fileList(ch []shadow.Change) []string {
+	files := make([]string, 0, len(ch))
+	for i, x := range ch {
 		if i == MaxFiles {
-			files = append(files, fmt.Sprintf("… and %d more", len(res.Changes)-MaxFiles))
+			files = append(files, fmt.Sprintf("… and %d more", len(ch)-MaxFiles))
 			break
 		}
-		files = append(files, ch.Status+" "+ch.Path)
+		files = append(files, x.Status+" "+x.Path)
 	}
-	rid, err := c.Store.Insert(ctx, store.Event{WorkspaceID: ws.ID, Agent: agent, Kind: "restore", Summary: "restored to " + label,
-		Status: "ok", SnapBefore: res.Safety.Commit, SnapAfter: res.After.Commit, Files: files, Note: note})
-	return res, rid, err
+	return files
 }
 
 func joinNotes(a, b string) string {

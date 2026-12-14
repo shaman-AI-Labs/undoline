@@ -208,10 +208,11 @@ func shellStep(ev *Event, cmd string) {
 	ev.Paths = nil
 }
 
-// otherStep fills an event for a tool Undoline does not know: redacted input, full rescan.
+// otherStep fills an event for a tool Undoline does not know: a redacted summary of its input (no file
+// contents), full rescan.
 func otherStep(ev *Event, input []byte) {
 	ev.Summary = ev.Tool
-	ev.Input = redact.Truncate(redact.String(string(input)), 2000)
+	ev.Input = redact.Input(input)
 	ev.Paths = nil
 }
 

@@ -427,3 +427,110 @@ func TestDotDotNamesAndOutsidePaths(t *testing.T) {
 		t.Fatalf("path leaving the project not flagged: %+v", got[1])
 	}
 }
+
+func TestSettingsFileKeepsUserContentAndFormat(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, ".claude", "settings.local.json")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	user := "{\n  \"zeta\": 1,\n  \"permissions\": {\"allow\": [\"Bash(npm test && echo <ok>)\"]},\n  \"big\": 12345678901234567890,\n" +
+		"  \"hooks\": {\"Stop\": [{\"hooks\": []}], \"Notification\": [{\"matcher\": \"x\", \"hooks\": [{\"type\": \"command\", \"command\": \"notify-send hi\"}]}]},\n  \"alpha\": true\n}\n"
+	os.WriteFile(path, []byte(user), 0o644)
+	a := get(t, "claude-code")
+	if _, err := a.Install(ws, "undl hook claude-code"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	s := string(b)
+	for _, want := range []string{`"Bash(npm test && echo <ok>)"`, "12345678901234567890", "notify-send hi"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("install changed user content (%s):\n%s", want, s)
+		}
+	}
+	if !(strings.Index(s, `"zeta"`) < strings.Index(s, `"permissions"`) && strings.Index(s, `"hooks"`) < strings.Index(s, `"alpha"`)) {
+		t.Fatalf("key order changed:\n%s", s)
+	}
+	if _, err := a.Uninstall(ws); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(path)
+	if strings.Contains(string(b), "null") || !strings.Contains(string(b), `"Stop": [`) || strings.Contains(string(b), "undl hook") {
+		t.Fatalf("uninstall damaged the user's hooks:\n%s", b)
+	}
+}
+
+func TestBackupKeepsTheOriginal(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, ".gemini", "settings.json")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o644)
+	a := get(t, "gemini")
+	var backups []string
+	for i := 0; i < 3; i++ {
+		res, err := a.Install(ws, "undl hook gemini")
+		if err != nil {
+			t.Fatal(err)
+		}
+		backups = append(backups, res.Backup)
+	}
+	if backups[0] == "" || backups[0] != backups[2] {
+		t.Fatalf("backups = %v", backups)
+	}
+	if b, _ := os.ReadFile(backups[0]); string(b) != `{"theme":"dark"}` {
+		t.Fatalf("backup no longer holds the original: %s", b)
+	}
+}
+
+func TestSettingsAreNeverWrittenThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symbolic links needs extra rights on Windows")
+	}
+	outside := filepath.Join(t.TempDir(), "victim")
+	os.WriteFile(outside, []byte("precious\n"), 0o644)
+	a := get(t, "claude-code")
+
+	// A planted temporary file that links outside the project.
+	ws := t.TempDir()
+	os.MkdirAll(filepath.Join(ws, ".claude"), 0o755)
+	os.Symlink(outside, filepath.Join(ws, ".claude", "settings.local.json.undl-tmp"))
+	if _, err := a.Install(ws, "undl hook claude-code"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "precious\n" {
+		t.Fatal("a file outside the project was overwritten")
+	}
+	if fi, _ := os.Lstat(filepath.Join(ws, ".claude", "settings.local.json")); fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("settings became a link")
+	}
+
+	// The settings file, or its folder, is itself a link.
+	for _, link := range []string{".claude/settings.local.json", ".claude"} {
+		ws := t.TempDir()
+		target := outside
+		if link == ".claude" {
+			target = t.TempDir()
+		} else {
+			os.MkdirAll(filepath.Join(ws, ".claude"), 0o755)
+		}
+		os.Symlink(target, filepath.Join(ws, filepath.FromSlash(link)))
+		if _, err := a.Install(ws, "undl hook claude-code"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("%s: install through a link was not refused: %v", link, err)
+		}
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "precious\n" {
+		t.Fatal("a file outside the project was overwritten")
+	}
+
+	// Copilot's uninstall must not delete through a linked .github folder.
+	ws = t.TempDir()
+	elsewhere := t.TempDir()
+	os.MkdirAll(filepath.Join(elsewhere, "hooks"), 0o755)
+	foreign := filepath.Join(elsewhere, "hooks", "undoline.json")
+	os.WriteFile(foreign, []byte(`{"hooks":{"x":[{"bash":"undl hook copilot x"}]}}`), 0o644)
+	os.Symlink(elsewhere, filepath.Join(ws, ".github"))
+	if _, err := get(t, "copilot").Uninstall(ws); err == nil {
+		t.Fatal("uninstall through a link was not refused")
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatal("a file outside the project was deleted")
+	}
+}

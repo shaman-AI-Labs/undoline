@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/shaman-ai-labs/undoline/internal/adapter"
 	"github.com/shaman-ai-labs/undoline/internal/core"
@@ -82,7 +84,10 @@ func main() {
 	case "status":
 		err = statusCmd(ctx, args)
 	case "mcp":
-		err = mcpCmd(ctx, args)
+		// The client ends the session by closing stdin. Ctrl-C falls back to the default (end the process):
+		// a restore is recorded before it touches files, so an interrupted one can still be undone.
+		stop()
+		err = mcpCmd(context.Background(), args)
 	case "version", "--version", "-v":
 		fmt.Println("undl", version)
 	case "help", "--help", "-h":
@@ -202,9 +207,7 @@ func installCmd(ctx context.Context, args []string, install bool) error {
 	if err != nil {
 		return err
 	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
-		return err
-	}
+	exe = hookExecutable(exe)
 	dataDir := ""
 	if os.Getenv("UNDL_DATA_DIR") != "" {
 		dataDir = c.Data.Root
@@ -213,6 +216,7 @@ func installCmd(ctx context.Context, args []string, install bool) error {
 	if err != nil {
 		return err
 	}
+	adapter.BackupDir = filepath.Join(c.Data.WorkspaceDir(res.Workspace.ID), "backups")
 	inst, err := a.Install(res.Workspace.Root, hookCmd)
 	if err != nil {
 		return err
@@ -223,7 +227,7 @@ func installCmd(ctx context.Context, args []string, install bool) error {
 	fmt.Printf("%s is now recorded in %s\n", a.Title(), res.Workspace.Root)
 	fmt.Printf("  hooks: %s (project only; global settings are untouched)\n", inst.File)
 	if inst.Backup != "" {
-		fmt.Printf("  previous file saved to %s\n", inst.Backup)
+		fmt.Printf("  copy of the file before Undoline first changed it: %s\n", inst.Backup)
 	}
 	for _, n := range inst.Notes {
 		fmt.Printf("  %s\n", n)
@@ -231,7 +235,35 @@ func installCmd(ctx context.Context, args []string, install bool) error {
 	return nil
 }
 
-func hookCmd(args []string) int {
+// hookExecutable picks the path hooks call undl by. A package manager's stable path (for example
+// /opt/homebrew/bin/undl) is preferred to the versioned file it links to, which disappears on upgrade.
+func hookExecutable(exe string) string {
+	if lp, err := exec.LookPath("undl"); err == nil {
+		if abs, err := filepath.Abs(lp); err == nil {
+			a, e1 := os.Stat(abs)
+			b, e2 := os.Stat(exe)
+			if e1 == nil && e2 == nil && os.SameFile(a, b) {
+				return abs
+			}
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		return resolved
+	}
+	return exe
+}
+
+// maxHookInput is the largest hook payload read; an edit of a very large file carries the whole file.
+const maxHookInput = 256 << 20
+
+func hookCmd(args []string) (code int) {
+	// A recorder must never get in the agent's way: even a crash ends with exit code 0 and no output.
+	defer func() {
+		if r := recover(); r != nil {
+			logHookError(fmt.Errorf("panic in hook: %v", r))
+			code = 0
+		}
+	}()
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "undl hook: missing agent")
 		return 0
@@ -253,7 +285,11 @@ func hookCmd(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var ev adapter.Event
-	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32<<20))
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxHookInput))
+	io.Copy(io.Discard, os.Stdin) // read to the end, so the agent never gets a broken pipe
+	if err == nil && len(raw) == maxHookInput {
+		err = fmt.Errorf("hook input larger than %d MB was not recorded", maxHookInput>>20)
+	}
 	if err == nil {
 		if ev, err = a.Parse(raw, rest); err == nil && ev.Phase != adapter.Ignore {
 			var c *core.Core
@@ -364,7 +400,7 @@ func timelineCmd(ctx context.Context, args []string) error {
 		if len(e.Files) > 0 {
 			files = strconv.Itoa(len(e.Files))
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", e.ID, ts, e.Agent, truncate(what, 70), files, status)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", e.ID, ts, printable(e.Agent), printable(truncate(what, 70)), files, printable(status))
 	}
 	return tw.Flush()
 }
@@ -398,7 +434,7 @@ func diffCmd(ctx context.Context, args []string) error {
 		}
 		return fmt.Errorf("step %d has no snapshot after it (%s)", id, ev.Note)
 	}
-	fmt.Printf("Step %d: %s — %s\n", ev.ID, ev.Agent, ev.Summary)
+	fmt.Printf("Step %d: %s — %s\n", ev.ID, printable(ev.Agent), printable(ev.Summary))
 	out, err := c.Repo(ws).Diff(ctx, ev.SnapBefore, ev.SnapAfter, stat)
 	if err != nil {
 		return err
@@ -431,16 +467,18 @@ func restoreCmd(ctx context.Context, args []string) error {
 		which = "after"
 	}
 	if !yes {
-		_, ch, err := c.PlanRestore(ctx, ws, id, after)
+		_, plan, err := c.PlanRestore(ctx, ws, id, after)
 		if err != nil {
 			return err
 		}
-		if len(ch) == 0 {
+		if len(plan.Changes) == 0 {
 			fmt.Printf("The project already matches the state %s step %d. Nothing to do.\n", which, id)
+			printSkipped(plan.Skipped)
 			return nil
 		}
-		fmt.Printf("Restoring to the state %s step %d would change %d file(s):\n", which, id, len(ch))
-		printChanges(ch)
+		fmt.Printf("Restoring to the state %s step %d would change %d file(s):\n", which, id, len(plan.Changes))
+		printChanges(plan.Changes)
+		printSkipped(plan.Skipped)
 		fmt.Printf("\nFiles Undoline ignores (.gitignore, .undlignore) are not touched.\nRun `undl restore %d%s --yes` to apply. The current state is saved first, so this can be undone.\n",
 			id, map[bool]string{true: " --after", false: ""}[after])
 		return nil
@@ -451,9 +489,7 @@ func restoreCmd(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("Restored the state %s step %d (%d file(s) changed).\n", which, id, len(res.Changes))
 	printChanges(res.Changes)
-	for _, s := range res.Skipped {
-		fmt.Printf("  skipped nested repository %s\n", s)
-	}
+	printSkipped(res.Skipped)
 	if !res.Exact {
 		fmt.Println("Warning: the project does not match the snapshot exactly; check `undl diff`.")
 	}
@@ -468,8 +504,28 @@ func printChanges(ch []shadow.Change) {
 			fmt.Printf("  … and %d more\n", len(ch)-200)
 			return
 		}
-		fmt.Printf("  %-8s %s\n", words[x.Status], x.Path)
+		fmt.Printf("  %-8s %s\n", words[x.Status], printable(x.Path))
 	}
+}
+
+func printSkipped(sk []shadow.Skip) {
+	for i, x := range sk {
+		if i == 50 {
+			fmt.Printf("  … and %d more left alone\n", len(sk)-50)
+			return
+		}
+		fmt.Printf("  left alone: %s (%s)\n", printable(x.Path), x.Reason)
+	}
+}
+
+// printable escapes control characters (newlines, terminal escape sequences) in text an agent or a file name
+// supplied, so it cannot forge timeline rows or change the terminal.
+func printable(s string) string {
+	if strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }) < 0 {
+		return s
+	}
+	q := strconv.QuoteToGraphic(s)
+	return q[1 : len(q)-1]
 }
 
 func checkpointCmd(ctx context.Context, args []string) error {

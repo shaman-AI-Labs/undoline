@@ -29,16 +29,31 @@ func Run(ctx context.Context, c *core.Core, ws *store.Workspace, argv []string, 
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	// Ctrl-C reaches the agent directly through the terminal; undl stays alive to take the final snapshot.
-	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT)
-	defer signal.Reset(syscall.SIGINT, syscall.SIGQUIT)
-	sigs := make(chan os.Signal, 2)
+	// Ctrl-C reaches the agent directly through the terminal; undl catches (and drops) it to stay alive for the
+	// final snapshot. Catching, not ignoring: an ignored signal would stay ignored in the agent too.
+	interrupts := make(chan os.Signal, 4)
+	signal.Notify(interrupts, syscall.SIGINT, syscall.SIGQUIT)
+	defer signal.Stop(interrupts)
+	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
 		c.Checkpoint(ctx, ws, agent, "", "run-end", "could not start: "+err.Error(), false)
 		return 127, err
 	}
+	stopForward := make(chan struct{})
+	defer close(stopForward)
+	go func() { // forwarding never waits for a snapshot in progress
+		for {
+			select {
+			case s := <-sigs:
+				cmd.Process.Signal(s)
+			case <-interrupts:
+			case <-stopForward:
+				return
+			}
+		}
+	}()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	tick := time.NewTicker(interval)
@@ -54,8 +69,6 @@ loop:
 		select {
 		case <-tick.C:
 			snap("files changed while " + agent + " was running")
-		case s := <-sigs:
-			cmd.Process.Signal(s)
 		case waitErr = <-done:
 			break loop
 		}
